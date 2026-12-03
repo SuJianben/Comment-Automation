@@ -6,7 +6,6 @@ from math import ceil
 import streamlit as st
 
 from .cache import ProductCache
-from .config import Config
 from .sync import sync_products
 
 log = logging.getLogger(__name__)
@@ -42,10 +41,10 @@ def _description(html):
     return "\n".join(line.strip() for line in "".join(parser.parts).splitlines() if line.strip())
 
 
-def _refresh():
+def _refresh(config):
     try:
         with st.spinner("正在同步店铺商品…"):
-            count = sync_products(Config.from_env())
+            count = sync_products(config)
         st.session_state['product_sync_notice'] = ("success", f"商品同步完成，本次读取 {count} 条变更。")
     except Exception:
         log.exception("商品同步失败")
@@ -53,11 +52,10 @@ def _refresh():
 
 
 def show_products(config, *, entered=False):
-    st.header("店铺商品")
     if entered:
-        _refresh()
+        _refresh(config)
     if st.button("刷新商品", key="refresh_products"):
-        _refresh()
+        _refresh(config)
     notice = st.session_state.get('product_sync_notice')
     if notice:
         getattr(st, notice[0])(notice[1])

@@ -1,15 +1,15 @@
 """Local Streamlit review queue; all state changes use ReviewWorkflow."""
 import os
-import re
 from pathlib import Path
-from types import SimpleNamespace
 
 import streamlit as st
 
-from .config import Config, DEFAULT_SHOPIFY_STORE_DOMAIN
+from .console_style import apply_console_style
 from .judgeme import JudgeMeClient
 from .product_ui import show_products
 from .sidebar_style import apply_sidebar_style, render_store_identity
+from .store_management_ui import select_store, show_store_management
+from .store_registry import StoreRegistry, shop_config
 from .workflow import ReviewWorkflow, run_daily_workflow
 from .workflow_store import utc_now
 
@@ -17,20 +17,8 @@ from .workflow_store import utc_now
 STATUS = {"approved": "已审核 · 待发送", "submitted": "已提交 · 待核实", "synced": "已核实生效", "failed": "失败 · 需核查", "sending": "发送中 · 需核查"}
 
 
-def _config():
-    domain = os.getenv("SHOPIFY_STORE_DOMAIN", DEFAULT_SHOPIFY_STORE_DOMAIN).strip().lower()
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*\.myshopify\.com", domain):
-        raise ValueError("请设置 SHOPIFY_STORE_DOMAIN，例如 example.myshopify.com。")
-    placeholder_domain = os.getenv("DEFAULT_EMAIL_DOMAIN", "").strip()
-    if not placeholder_domain:
-        raise ValueError("请设置 DEFAULT_EMAIL_DOMAIN，与生成草稿时的设置一致。")
-    config = SimpleNamespace(domain=domain, db_path=Path(os.getenv("SYNC_DB_PATH", "data/products.sqlite3")),
-                             timezone=os.getenv("SYNC_TIMEZONE", "Asia/Shanghai"))
-    return config, placeholder_domain
-
-
-def _client(domain):
-    token = os.getenv("JUDGEME_PRIVATE_API_TOKEN", "").strip()
+def _client(domain, token):
+    token = token.strip()
     if not token:
         raise ValueError("请先设置 JUDGEME_PRIVATE_API_TOKEN。")
     return JudgeMeClient(domain, token)
@@ -72,7 +60,7 @@ def _draft_form(flow, draft):
         submitted = st.form_submit_button("确认并提交", type="primary", disabled=bool(draft['is_test']))
     if submitted:
         try:
-            client = _client(flow.config.domain)
+            client = _client(flow.config.domain, flow.judgeme_token)
             flow.approve(draft_id, reviewer_name=name, reviewer_email=email, is_authorized=authorized,
                          authorization_reference=authorization_reference, operator=operator, rating=rating,
                          review_title=title, review_body=body)
@@ -90,7 +78,7 @@ def _approved_item(flow, draft):
     st.caption("该记录已审核，但尚未发送。")
     if st.button("提交已审核记录", key=f"send-{draft['id']}"):
         try:
-            client = _client(flow.config.domain)
+            client = _client(flow.config.domain, flow.judgeme_token)
             message = _send(flow, draft['id'], client)
         except ValueError as exc:
             st.error(str(exc))
@@ -131,16 +119,21 @@ def _history_item(flow, item):
                     _notice("已记录核实结果。")
 
 
-def _sidebar(flow, placeholder_domain):
+def _sidebar(flow, placeholder_domain, store):
     with st.sidebar:
         st.subheader("配置检查")
         st.caption("当前生效配置")
-        for label, key in (("Shopify API Token", "SHOPIFY_API_TOKEN"),
-                           ("LLM API Key", "LLM_API_KEY"),
-                           ("LLM 模型", "LLM_MODEL"),
-                           ("Judge.me Token", "JUDGEME_PRIVATE_API_TOKEN")):
-            state = "已配置" if os.getenv(key, "").strip() else "未配置"
-            st.write(f"{label}：{state}")
+        for label, configured in (("Shopify API Token", bool(store.shopify_token)),
+                                  ("LLM API Key", bool(os.getenv("LLM_API_KEY", "").strip())),
+                                  ("LLM 模型", bool(os.getenv("LLM_MODEL", "").strip())),
+                                  ("Judge.me Token", bool(store.judgeme_token))):
+            state = "已配置" if configured else "未配置"
+            state_class = "ready" if configured else "missing"
+            st.markdown(
+                f'<div class="config-row"><span>{label}</span>'
+                f'<span class="config-row__state config-row__state--{state_class}">{state}</span></div>',
+                unsafe_allow_html=True,
+            )
         st.divider()
         st.subheader("操作")
         if st.button("从 Shopify 拉取并生成新草稿", use_container_width=True):
@@ -148,7 +141,7 @@ def _sidebar(flow, placeholder_domain):
                 st.error("请先配置 LLM_API_KEY 和 LLM_MODEL，再生成草稿。")
             else:
                 try:
-                    config = Config.from_env()
+                    config = flow.config
                     with st.spinner("正在拉取商品并生成草稿，请稍候…"):
                         summary = run_daily_workflow(config, placeholder_domain)
                 except Exception:
@@ -165,19 +158,40 @@ def _sidebar(flow, placeholder_domain):
 def run():
     st.set_page_config(page_title="评价审核", page_icon="✳", layout="wide")
     apply_sidebar_style()
-    st.title("评价审核")
+    apply_console_style()
+    db_path = Path(os.getenv("SYNC_DB_PATH", "data/products.sqlite3"))
+    registry = StoreRegistry(db_path)
     try:
-        config, placeholder_domain = _config()
+        registry.bootstrap()
+        store = select_store(registry)
+    except (ValueError, OSError) as exc:
+        registry.close()
+        st.error(str(exc))
+        st.stop()
+    page = st.sidebar.radio("导航", ["评价审核", "店铺商品", "店铺管理"], key="navigation")
+    if store is None or page == "店铺管理":
+        st.title("店铺管理")
+        message = st.session_state.pop("store_notice", None)
+        if message:
+            st.success(message)
+        show_store_management(registry, store)
+        registry.close()
+        return
+    try:
+        config = shop_config(store)
+        placeholder_domain = os.getenv("DEFAULT_EMAIL_DOMAIN", "").strip()
         flow = ReviewWorkflow(config, placeholder_domain)
+        flow.judgeme_token = store.judgeme_token
     except ValueError as exc:
+        registry.close()
         st.error(str(exc))
         st.stop()
     try:
         render_store_identity(config.domain)
-        page = st.sidebar.radio("导航", ["评价审核", "店铺商品"], key="navigation")
         previous_page = st.session_state.get("previous_navigation")
         st.session_state["previous_navigation"] = page
-        _sidebar(flow, placeholder_domain)
+        _sidebar(flow, placeholder_domain, store)
+        st.title(page)
         if page == "店铺商品":
             show_products(config, entered=previous_page != page)
             return
@@ -189,7 +203,11 @@ def run():
         with pending_tab:
             pending = flow.store.list_by_status(config.domain, ['pending_review'])
             approved = flow.store.list_by_status(config.domain, ['approved'])
-            st.write(f"待审核 {len(pending)} 条 · 已审核待发送 {len(approved)} 条")
+            left, right = st.columns(2)
+            with left:
+                st.metric("待审核", len(pending))
+            with right:
+                st.metric("已审核待发送", len(approved))
             if not pending and not approved:
                 st.info("暂无待处理评价。")
             for draft in pending:
@@ -204,3 +222,4 @@ def run():
                 _history_item(flow, item)
     finally:
         flow.close()
+        registry.close()
