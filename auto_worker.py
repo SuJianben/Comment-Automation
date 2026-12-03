@@ -22,7 +22,7 @@ def main():
         handlers=[RotatingFileHandler(log_path, maxBytes=2_000_000, backupCount=3, encoding='utf-8'), logging.StreamHandler()])
     config = Config.from_env()
     email_domain = os.environ.get('DEFAULT_EMAIL_DOMAIN', '')
-    limit = int(os.environ.get('WORKER_DAILY_LIMIT', '2'))
+    limit = int(os.environ.get('WORKER_DAILY_LIMIT', '50'))
     interval = int(os.environ.get('WORKER_INTERVAL_SECONDS', '60'))
     if not 1 <= limit <= 50 or interval < 10:
         parser.error('WORKER_DAILY_LIMIT 必须是 1 或 50，WORKER_INTERVAL_SECONDS 必须至少为 10')
